@@ -16,17 +16,19 @@ nav_order: 3
 # Summary
 [summary]: #summary
 
-[RFC 0004 (Database Snapshot and Checkpoint)](https://github.com/Chaguar/rfcs/blob/9422cd137f3366d1510936a34b4ca6285bf54adc/0004-database-snapshot-and-checkpoint.md)
-halts a committer whose state hash does not match the checkpoint the organizations attested to. It
-leaves finding where the states differ, and repairing them, as future work. State Divergence
-Localization and Repair (SDLR) defines both:
+The [Database Snapshot and Checkpoint RFC](https://github.com/Chaguar/rfcs/blob/9422cd137f3366d1510936a34b4ca6285bf54adc/0004-database-snapshot-and-checkpoint.md)
+([#8](https://github.com/Chaguar/rfcs/pull/8)) halts a committer whose state hash does not match
+the checkpoint the organizations attested to. It leaves finding where the states differ, and
+repairing them, as future work. State Divergence Localization and Repair (SDLR) defines both:
 
 1. **Bucketed state digests.** The snapshot hasher stores a digest per table and per *bucket*, the
    rows whose keys share their first K bits (alternatives: [Merkle trees, positional or `H(key)`
    buckets](#hash-structure)), and derives the root from them at no measurable cost (alternative:
    [keep the root byte-identical](#root-encoding)). Buckets also let one table be hashed in
    parallel. The snapshot transaction carries K
-   (alternatives: [K fixed, or K in the channel config](#source-of-k)).
+   (alternatives: [K fixed, or K in the channel config](#source-of-k)). TX IDs are stored as
+   binary, so `tx_status` gets 2^K buckets like every table (alternative: [keep the hex
+   text](#stored-form-of-tx-ids)).
 2. **Offline compare and report.** A healthy organization sends its digests, the halted one asks for
    the differing buckets, and receives only their rows (alternative: [a committer
    API](#how-organizations-exchange-data)). The report names the transactions that wrote each
@@ -45,10 +47,11 @@ nothing else:
 - **Finding what differs** means dumping and comparing two full state databases. The cost grows
   with the database, not with the divergence: at 100,000 transactions per second, `tx_status` alone
   gains 8.6 billion rows a day.
-- **Fixing it** has no tool. `committer db clone` lists and deletes clones. RFC 0004 leaves
-  rolling back to an earlier clone as future work, and the committer has no block-store rollback
-  command. The [Snapshot Bootstrap RFC](https://github.com/Chaguar/rfcs/pull/12) can rebuild a
-  committer from a healthy organization's archive, but that moves and loads the full database.
+- **Fixing it** has no tool. `committer db clone` lists and deletes clones. The Database Snapshot
+  and Checkpoint RFC leaves rolling back to an earlier clone as future work, and the committer has
+  no block-store rollback command. The [Snapshot Bootstrap
+  RFC](https://github.com/Chaguar/rfcs/pull/12) can rebuild a committer from a healthy
+  organization's archive, but that moves and loads the full database.
 
 SDLR finds the differing rows by exchanging megabytes, starts the root-cause analysis from a block
 number and a transaction ID, and repairs by writing only the differing buckets: no full
@@ -61,9 +64,9 @@ re-bootstrap, and no re-processing of a snapshot interval after a rollback.
 
 - **Bucket.** The rows of a table whose keys start with the same K bits: a contiguous key range,
   with a SHA-256 digest of its rows (alternatives: [Merkle trees, positional or `H(key)`
-  buckets](#hash-structure)). Every table gets 2^K buckets; `tx_status` reads 2K bits to get them
-  (see [Key distribution](#key-distribution); alternative: [store TX IDs as
-  binary](#stored-form-of-tx-ids)).
+  buckets](#hash-structure)). Every table, `tx_status` included, gets 2^K buckets,
+  because SDLR stores TX IDs as binary (see [TX IDs in binary](#tx-ids-in-binary); alternative:
+  [keep the hex text](#stored-form-of-tx-ids)).
 - **Bucket bits (K).** Carried by the snapshot transaction, so every organization uses the same
   value, and a network can raise it as its tables grow
   (alternatives: [K fixed, or K in the channel config](#source-of-k)).
@@ -76,8 +79,7 @@ re-bootstrap, and no re-processing of a snapshot interval after a rollback.
 
 ## Taking a snapshot
 
-As in RFC 0004, except that the snapshot transaction carries K
-(alternatives: [K fixed, or K in the channel config](#source-of-k)):
+As in the Database Snapshot and Checkpoint RFC, except that the snapshot transaction carries K:
 
 ```go
 tx := &applicationpb.Tx{
@@ -103,8 +105,7 @@ local snapshot hash 7c21… for block 120000 does not match the checkpoint hash 
 ```
 
 **Org A** is the halted organization. **Org B** is one that committed the checkpoint; its committer
-keeps running, and its commands read its clone and stored digests, not its live state. The
-organizations exchange files (alternative: [a committer API](#how-organizations-exchange-data)).
+keeps running, and its commands read its clone and stored digests, not its live state.
 
 1. **Org A: find a peer.** Contact an organization that committed the checkpoint.
 2. **Org B: export digests** of its clone for the snapshot block:
@@ -191,7 +192,7 @@ Org A sends Org B only bucket ids. Org B never needs Org A's digests or rows.
 
 - Digest files reveal only hashes. Exported rows reveal state only for the differing buckets, which
   the peer already holds, except a corrupted value, which the peer has never seen. Organizations
-  choose the channel (alternative: [a committer API](#how-organizations-exchange-data)).
+  choose the channel.
 - A repair needs database administrator credentials, not channel credentials.
 
 # Reference-level explanation
@@ -207,8 +208,7 @@ local and excluded. SDLR keeps the row encoding and the table combine, and adds 
 
 ```
 row        = len(key) ‖ key ‖ len(value) ‖ value [‖ version]   (8-byte lengths; version on ns tables)
-K_t        = 2K for tx_status, K for every other table   (2^K buckets either way)
-bucket(k)  = the first ⌈K_t/8⌉ bytes of key k, bits past K_t cleared; a short key is zero-padded
+bucket(k)  = the first ⌈K/8⌉ bytes of key k, bits past K cleared; a short key is zero-padded
 digest(b)  = SHA256( row₀ ‖ row₁ ‖ … )   over the rows of bucket b, in primary-key order
 table      = SHA256( Σ_{b non-empty, ascending}  b ‖ digest(b) )
 root       = SHA256( Σ_tables  len(name) ‖ name ‖ len(table) ‖ table )   (unchanged combine)
@@ -216,7 +216,9 @@ root       = SHA256( Σ_tables  len(name) ‖ name ‖ len(table) ‖ table )   
 
 - Each row is folded once. One bucket fold is live at a time, and the only extra work is one
   finalization per non-empty bucket.
-- The bucket never decreases in primary-key order, so each bucket is a contiguous range.
+- The bucket never decreases in primary-key order, so each bucket is a contiguous key range. A
+  range scan seeks only where the table is stored in key order (see
+  [Storage order](#storage-order)).
 - The bucket id is the key's own prefix, so the encoding puts no bound on K, and the endorsers can
   raise it as tables grow.
 - The digests depend only on content, K and the format version, not on page size, worker count,
@@ -230,9 +232,10 @@ root       = SHA256( Σ_tables  len(name) ‖ name ‖ len(table) ‖ table )   
 
 **CPU cost of hashing one table, measured in memory.** 8,000,000 synthetic rows (32-byte keys,
 40-byte values) are hashed with SHA-256 on an Intel Xeon (Cascadelake) host with 16 cores and 32
-hardware threads. There are no database reads, so the figures isolate hashing from page I/O.
-Throughput is rows hashed per second of wall time; "speed" is today's wall time divided by the
-scheme's, in the same run.
+hardware threads. There are no database reads, so the figures isolate hashing from page I/O. The
+[benchmark](https://github.com/liran-funaro/chaguar-committer/tree/sdlr-hashbench/service/snapshothasher/hashbench)
+runs with `go run ./service/snapshothasher/hashbench`. Throughput is rows hashed per second of wall
+time; "speed" is today's wall time divided by the scheme's, in the same run.
 
 | scheme                                               | workers | M rows/s  | speed vs today | digests stored per table |
 |------------------------------------------------------|---------|-----------|----------------|--------------------------|
@@ -247,9 +250,9 @@ scheme's, in the same run.
 
 - Today's chain cannot be split, so it has one worker. Each bucketed figure spans three runs at
   K = 16; the table digest was the same for every worker count.
-- Scaling flattens past 8 workers: the host has 16 cores on two sockets, and 32 workers share
-  hyperthreads. Today's hasher already hashes tables in parallel, so the gain is for a table that
-  dominates the hash time, such as `tx_status`.
+- Absolute rates and the scaling depend on the host. Here scaling flattens past 8 workers: the host
+  has 16 cores on two sockets, and 32 workers share hyperthreads. Today's hasher already hashes
+  tables in parallel, so the gain is for a table that dominates the hash time, such as `tx_status`.
 - The last two rows are one earlier single-worker run at 4,096 buckets. The second fold hashes
   every row twice and the Merkle tree hashes every row and inner node, so neither cost depends on
   the bucket count.
@@ -280,23 +283,37 @@ byte-identical](#root-encoding)). **To evaluate:** the hashing share on a cluste
 
 ### Key distribution
 
-- **`tx_status`** keys are TX IDs stored as text: the 64-character lowercase hex of
-  SHA-256(nonce ‖ creator). Each byte is one of 16 characters and carries 4 bits, so K bits of
-  key reach only 2^(K/2) buckets. Reading 2K bits restores 2^K. With K = 16, two million IDs fill
-  256 of the 65,536 buckets at K bits, and all of them at 2K bits, at most 57 rows each
-  (measured). An alternative exists: the committer could [store TX IDs as
-  binary](#stored-form-of-tx-ids), and `tx_status` would then read K bits like every other table.
-- **This relies on the orderer.** Its request filter rejects any TX ID that is not exactly that
-  hex
+- **`tx_status`** keys are TX IDs stored as binary: SHA-256(nonce ‖ creator), uniform, so K bits
+  reach all 2^K buckets.
+- **User namespaces** have their applications' skew. Skew never affects correctness,
+  only the size of a differing bucket (see [Unresolved questions](#unresolved-questions)).
+
+### TX IDs in binary
+
+- **Every TX ID is the 64-character lowercase hex of SHA-256(nonce ‖ creator).** The orderer's
+  request filter rejects any other
   ([sigfilter.go](https://github.com/Chaguar/orderer/blob/93bb65296431dfbc8f48b32f328e5e2329ef8b9d/common/requestfilter/sigfilter.go#L146-L153),
   [proputils.go](https://github.com/Chaguar/common/blob/8d6cc00f135140a178557b6c87588add20cd2ead/protoutil/proputils.go#L400-L426)),
-  but the committer only requires a non-empty ID. An ID in another encoding still hashes
-  correctly; it only skews bucket sizes. Raw binary IDs at 2K bits put nearly every row in its
-  own bucket (about 36 bytes of digests per TX), and short text IDs crowd a few buckets. The
-  hasher cannot decode the hex itself: a decoded prefix no longer follows the stored key order.
-  Storing TX IDs as binary would also remove this reliance.
-- **User namespaces** keep K bits, and their applications' skew. Skew never affects correctness,
-  only the size of a differing bucket (see [Unresolved questions](#unresolved-questions)).
+  and the genesis block's config transaction gets its ID the same way
+  ([genesis.go](https://github.com/Chaguar/common/blob/8d6cc00f135140a178557b6c87588add20cd2ead/common/genesis/genesis.go#L41)).
+  The committer itself requires only a non-empty ID today.
+- **The sidecar checks and decodes it once,** when it parses the transaction, and rejects an ID
+  that is not that hex. From there a TX ID is 32 bytes throughout the committer, `tx_status`
+  included, so the coordinator and the VC need no conversion.
+- **Only the client-facing APIs use hex:** the query service (`query.proto`) and the sidecar's
+  notifications (`notify.proto`, and `TxRef` in `ref.proto`) encode and decode it at their edge.
+  Internal messages that carry `TxRef` need a `bytes` field, because a proto3 `string` must be
+  valid UTF-8.
+- **Blocks keep the hex ID,** so the block store and block queries are unchanged.
+
+### Storage order
+
+Buckets, hasher pages and each worker's share of a table are key-range scans. They seek only where
+the primary key is stored in key order. That holds on PostgreSQL. On YugabyteDB the hashed tables'
+primary keys are hash-sharded today, so each such scan reads the whole table
+([Chaguar/committer#986](https://github.com/Chaguar/committer/issues/986)). The per-page cost, the
+parallel speedup, the hold estimates and the reason to reject `H(key)` buckets all assume
+key-ordered storage, so on YugabyteDB they depend on the fix to #986.
 
 ### Storage and lifetime
 
@@ -315,7 +332,7 @@ header   magic "CHSD" ‖ uint16 format_version ‖ uint64 snapshot_block ‖ ui
 root     32 bytes
 tables   uint32 count, then for each table in combine order:
            len(name) ‖ name ‖ table_digest (32) ‖ uint32 non_empty_buckets
-           ‖ { bucket (⌈K_t/8⌉ bytes) ‖ digest (32) } × non_empty_buckets
+           ‖ { bucket (⌈K/8⌉ bytes) ‖ digest (32) } × non_empty_buckets
 ```
 
 The header makes the file self-describing. Tools refuse another format version, so a future scheme
@@ -324,9 +341,8 @@ change fails loudly instead of reading as a divergence.
 ## Compare protocol
 
 Compare always involves both organizations: a verified checkpoint needs no proof, and a failed one
-starts with the operator contacting the other organizations. So SDLR defines no inclusion proofs
-(alternatives: [Merkle trees, positional or `H(key)` buckets](#hash-structure)). Each round narrows
-the search:
+starts with the operator contacting the other organizations. So SDLR defines no inclusion proofs.
+Each round narrows the search:
 
 | round | sent                                   | size (1-billion-row table, K = 16) | narrows to             |
 |-------|----------------------------------------|------------------------------------|------------------------|
@@ -340,7 +356,8 @@ the search:
 - Compare shows the local root, the peer root and the checkpoint hash, which the halt records in
   `SnapshotState.checkpoint_hash` (defined in common, unset today). A peer whose root differs from
   the checkpoint cannot supply rows for a patch.
-- Rows are diffed per requested bucket, with one range scan on each side. A table on one side only
+- Rows are diffed per requested bucket, with one range scan on each side (see
+  [Storage order](#storage-order)). A table on one side only
   is a difference like any other: compare lists it and requests all its buckets.
 
 ## Report
@@ -379,10 +396,11 @@ Write the report before repairing: the repair rolls back the block store the rep
    aside, kept until the checkpoint commits, and rename the clone to the state database's name.
    Rollback promotes the previous `CHECKPOINTED` clone instead, and renames the diverging clone
    aside.
-4. **Roll back the block store** to the block before L, the lowest block whose status the patch
-   changes, and at most S. Write last-committed as S−1, as the bootstrap import does.
-5. **Start the committer.** The sidecar's existing recovery re-appends blocks L to S−1 with their
-   repaired statuses, and processing continues from S. The regular transactions of S are
+4. **Roll back the block store** to block L−1. L is the lowest block whose status the patch
+   changes, or S when it changes none; for rollback, S is the previous snapshot block and L = S.
+   Write last-committed as S−1, as the bootstrap import does.
+5. **Start the committer.** The sidecar's existing recovery re-appends blocks L to S−1, if any,
+   with their repaired statuses, and processing continues from S. The regular transactions of S are
    duplicates, which the VC resolves to their original status.
 
 **Why promotion frees the clone name.** Clones are named `snapshot_<block>`, and the VC reuses a
@@ -412,8 +430,9 @@ hashed. Patch stalls once, rollback twice. The hold needs a HOLD without a retry
 
 A page is 1,000 rows, the default `hash-batch-size`, and each worker reads a page and then hashes
 it, as the hasher does today. The hashing figures are the in-memory measurements above. The
-32-worker row assumes the database serves 32 readers at the same page latency. **To evaluate:**
-both rows on a cluster.
+32-worker row assumes the database serves 32 readers at the same page latency, and both rows
+assume key-ordered storage (see [Storage order](#storage-order)). **To evaluate:** both rows on a
+cluster.
 
 ### Constraints
 
@@ -433,12 +452,16 @@ both rows on a cluster.
 
 ## Impact per component
 
-- **common:** `committerpb` gains `BucketBitsKey`, and `SnapshotState` gains `bucket_bits` and
-  `digest_format_version`. The bucketed scheme and its normative test vectors live here, so tools
-  outside the committer can reproduce it.
+- **common:** `committerpb` gains `BucketBitsKey`, internal messages carry TX IDs as `bytes`, and
+  `SnapshotState` gains `bucket_bits` and `digest_format_version`. The bucketed scheme and its
+  normative test vectors live here, so tools outside the committer can reproduce it.
 - **committer:**
   - **Sidecar:** the `_snapshot` form check requires the `bucket-bits` read-write, with K > 2.
-  - **VC:** the preparer and the clone step carry K; the halt sets `checkpoint_hash`.
+    Parsing rejects a TX ID that is not 64 lowercase hex characters and decodes it; notifications
+    encode it back.
+  - **Query service:** decodes the requested TX IDs and encodes the returned ones.
+  - **VC:** stores TX IDs as bytes; the preparer and the clone step carry K; the halt sets
+    `checkpoint_hash`.
   - **Snapshot hasher:** computes the bucketed scheme, hashes a table's buckets in parallel, and
     stores the digests.
   - **CLI:** a `committer db divergence` group: `export-digests`, `compare`, `export-rows`, `report`
@@ -451,7 +474,7 @@ both rows on a cluster.
 - **Storage:** about 2.3 MB per table per snapshot at K = 16, doubling with each extra bit.
 - **Only as good as the checkpoint.** An aborted snapshot leaves nothing to verify a repair
   against. A checkpoint that matches no organization halts every organization on every restart, and
-  neither SDLR nor RFC 0004 gets past it.
+  neither SDLR nor the Database Snapshot and Checkpoint RFC gets past it.
 - **Every repair waits for a full rehash** before the checkpoint transaction verifies it.
 - **Statuses can change after clients received them.** The blocks from L to the halt get their
   repaired statuses; a notification already sent cannot be retracted. The Snapshot Bootstrap RFC
@@ -459,6 +482,8 @@ both rows on a cluster.
 - **Patch consumes the diverging clone.** The report and the renamed state database remain as
   evidence.
 - **Skewed application keys** make a differing bucket larger to exchange.
+- **TX IDs change form inside the committer.** The client-facing APIs convert at their edge, and a
+  client that bypasses the orderer with a non-hex ID is rejected.
 
 # Rationale and alternatives
 [alternatives]: #alternatives
@@ -471,7 +496,8 @@ both rows on a cluster.
 - **Leaves indexed by row position.** One missing row, the case SDLR exists to find, shifts every
   later leaf.
 - **Buckets by `H(key)`.** Uniform, but a differing bucket is scattered, so rescanning it becomes a
-  filtered full scan instead of an index seek.
+  filtered full scan instead of an index seek. This assumes key-ordered storage, which YugabyteDB
+  needs #986 for (see [Storage order](#storage-order)).
 
 ## Root encoding
 
@@ -503,18 +529,12 @@ same K.
 
 ## Stored form of TX IDs
 
-- **Store TX IDs as binary.** The sidecar rejects an ID the orderer would have rejected and decodes
-  it once, when it parses the transaction. From there a TX ID is 32 bytes throughout the committer,
-  `tx_status` included, so the VC needs no conversion. Every table then reads K bits, bucket sizes
-  no longer rest on a check outside the committer, and `tx_status` keys halve.
-  - Only the client-facing APIs encode hex again: the query service (`query.proto`) and the
-    sidecar's notifications (`notify.proto`, and `TxRef` in `ref.proto`).
-  - Internal messages that carry `TxRef` need a `bytes` field, because a proto3 `string` must be
-    valid UTF-8.
-  - Blocks keep the hex ID, so the block store and block queries are unchanged.
-
-  It is a schema change outside SDLR, possible now because no system is deployed; if it lands,
-  `tx_status` drops to K bits.
+- **Keep the hex text and read 2K bits of `tx_status` keys.** No change outside SDLR, but 2K bits
+  of hex reach 2^K buckets only when K is a multiple of 4: K = 6 reaches 32 of 64 buckets and
+  K = 10 reaches 512 of 1,024, because a character's leading bits do not split evenly. At K = 16,
+  two million IDs fill 256 of the 65,536 buckets at K bits and all of them at 2K bits (measured).
+  The bucket sizes would also rest on the orderer's encoding check, and the hasher cannot decode
+  the hex itself, because a decoded prefix no longer follows the stored key order.
 
 ## When digests are computed
 
@@ -550,11 +570,15 @@ same K.
 # Testing
 [testing]: #testing
 
-- **Scheme:** normative test vectors in common (empty tables, single rows, short keys, several K,
-  hex and non-hex IDs); bucket ids never decrease in primary-key order; page size, worker count and
-  completion order do not change the exported file.
+- **Scheme:** normative test vectors in common (empty tables, single rows, short keys, several K);
+  bucket ids never decrease in primary-key order; page size, worker count and completion order do
+  not change the exported file.
 - **Snapshot transaction:** the form check rejects K ≤ 2, a version, a second or blind
   write, or no write, the same way on every committer; K survives every record transition.
+- **TX IDs:** the sidecar rejects an ID that is not 64 lowercase hex characters; the query service
+  and notifications return the hex a client submitted.
+- **Storage order:** on both backends, the hasher page and bucket queries are index scans
+  (`EXPLAIN`), once #986 is fixed.
 - **Storage:** digest rows of a record that is not `COMPLETED` are never read.
 - **Compare:** a modified value, a missing row, an extra row and a missing table are reported
   exactly; a mismatched snapshot block, K or format version is refused; a peer that also diverged is
@@ -572,7 +596,7 @@ same K.
 # Dependencies
 [dependencies]: #dependencies
 
-- **[RFC 0004](https://github.com/Chaguar/rfcs/blob/9422cd137f3366d1510936a34b4ca6285bf54adc/0004-database-snapshot-and-checkpoint.md):**
+- **[Database Snapshot and Checkpoint RFC](https://github.com/Chaguar/rfcs/blob/9422cd137f3366d1510936a34b4ca6285bf54adc/0004-database-snapshot-and-checkpoint.md)** ([#8](https://github.com/Chaguar/rfcs/pull/8)):
   the snapshot transaction, hash and clone lifecycle that SDLR extends.
 - **[Snapshot Bootstrap RFC](https://github.com/Chaguar/rfcs/pull/12):** clone-operation references,
   snapshot-aware block-store rollback, the staged bootstrap block, and re-bootstrap as the fallback.
@@ -580,6 +604,8 @@ same K.
   limit.
 - **[Chaguar/committer#941](https://github.com/Chaguar/committer/issues/941):** sidecar recovery
   must restore stored statuses, which step 5 relies on.
+- **[Chaguar/committer#986](https://github.com/Chaguar/committer/issues/986):** key-ordered
+  storage of the hashed tables on YugabyteDB, which every key-range scan relies on.
 
 # Unresolved questions
 [unresolved]: #unresolved-questions
@@ -596,7 +622,7 @@ Through the RFC process:
 To investigate or evaluate:
 
 - Rename and promotion on YugabyteDB (procedure step 3).
-- The hashing share, the hold, and digest-row writes on a cluster.
+- The hashing share, the hold, and digest-row writes on a cluster; on YugabyteDB, after #986.
 
 During implementation: the K the submitting tool proposes by default, the command flags, and how
 the tool detects a connected committer service.
