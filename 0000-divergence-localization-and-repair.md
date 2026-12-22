@@ -298,9 +298,12 @@ byte-identical](#root-encoding)). **To evaluate:** the hashing share on a cluste
   and the genesis block's config transaction gets its ID the same way
   ([genesis.go](https://github.com/Chaguar/common/blob/8d6cc00f135140a178557b6c87588add20cd2ead/common/genesis/genesis.go#L41)).
   The committer itself requires only a non-empty ID today.
-- **The sidecar checks and decodes it once,** when it parses the transaction, and rejects an ID
-  that is not that hex. From there a TX ID is 32 bytes throughout the committer, `tx_status`
-  included, so the coordinator and the VC need no conversion.
+- **The sidecar checks and decodes it once,** when it parses the transaction. An ID that is not
+  that hex has no 32-byte form, so it is handled as a missing ID is today
+  ([mapping.go](https://github.com/Chaguar/committer/blob/0dfb943416049db93b0ccee4fd35ba946e2d2aec/service/sidecar/mapping.go#L237-L238)):
+  the transaction gets `MALFORMED_MISSING_TX_ID`, which is not stored in the state database, and
+  a config transaction is unprocessable. From there a TX ID is 32 bytes throughout the committer,
+  `tx_status` included, so the coordinator and the VC need no conversion.
 - **Only the client-facing APIs use hex:** the query service (`query.proto`) and the sidecar's
   notifications (`notify.proto`, and `TxRef` in `ref.proto`) encode and decode it at their edge.
   Internal messages that carry `TxRef` need a `bytes` field, because a proto3 `string` must be
@@ -458,8 +461,9 @@ cluster.
   normative test vectors live here, so tools outside the committer can reproduce it.
 - **committer:**
   - **Sidecar:** the `_snapshot` form check requires the `bucket-bits` read-write, with K > 2.
-    Parsing rejects a TX ID that is not 64 lowercase hex characters and decodes it; notifications
-    encode it back.
+    Parsing decodes the TX ID; a transaction whose ID is not 64 lowercase hex characters gets
+    `MALFORMED_MISSING_TX_ID` (a config transaction is unprocessable). Notifications encode it
+    back.
   - **Query service:** decodes the requested TX IDs and encodes the returned ones.
   - **VC:** stores TX IDs as bytes; the preparer and the clone step carry K; the halt sets
     `checkpoint_hash`.
@@ -484,7 +488,7 @@ cluster.
   evidence.
 - **Skewed application keys** make a differing bucket larger to exchange.
 - **TX IDs change form inside the committer.** The client-facing APIs convert at their edge, and a
-  client that bypasses the orderer with a non-hex ID is rejected.
+  client that bypasses the orderer with a non-hex ID gets `MALFORMED_MISSING_TX_ID`.
 
 # Rationale and alternatives
 [alternatives]: #alternatives
@@ -576,8 +580,9 @@ same K.
   not change the exported file.
 - **Snapshot transaction:** the form check rejects K ≤ 2, a version, a second or blind
   write, or no write, the same way on every committer; K survives every record transition.
-- **TX IDs:** the sidecar rejects an ID that is not 64 lowercase hex characters; the query service
-  and notifications return the hex a client submitted.
+- **TX IDs:** a transaction whose ID is not 64 lowercase hex characters gets
+  `MALFORMED_MISSING_TX_ID` and is not stored, and a config transaction with such an ID is
+  unprocessable; the query service and notifications return the hex a client submitted.
 - **Storage order:** on both backends, the hasher page and bucket queries are index scans
   (`EXPLAIN`), once #986 is fixed.
 - **Storage:** digest rows of a record that is not `COMPLETED` are never read.
