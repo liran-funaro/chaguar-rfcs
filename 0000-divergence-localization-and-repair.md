@@ -277,7 +277,8 @@ byte-identical](#root-encoding)). **To evaluate:** the hashing share on a cluste
   coordinator's dependency on the key costs nothing, since the sidecar already drains around each
   snapshot transaction.
 - The form check requires only K > 2; there is no range (alternatives: [a range in the channel
-  config or in node configuration](#source-of-k)). The admins who endorse the snapshot
+  config or in node configuration](#source-of-k)). The floor only rules out one, two and four
+  buckets per table, which barely narrow a diff. The admins who endorse the snapshot
   transaction choose K, and `SnapshotEndorsement` enforces their choice. The one-byte value caps K
   at 255. The submitter proposes K from its own row-count estimate.
 
